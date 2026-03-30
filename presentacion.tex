@@ -1,0 +1,1830 @@
+\documentclass[aspectratio=169,10pt]{beamer}
+
+\usetheme{Madrid}
+\usecolortheme{whale}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[spanish]{babel}
+\usepackage{listings}
+\usepackage{tikz}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage[backend=biber, style=numeric, sorting=none]{biblatex}
+\addbibresource{referencias.bib}
+
+\usetikzlibrary{arrows.meta, positioning, shapes.geometric, calc, fit, backgrounds, decorations.pathreplacing}
+
+\definecolor{domainblue}{RGB}{30, 90, 160}
+\definecolor{appgreen}{RGB}{40, 140, 70}
+\definecolor{infraorange}{RGB}{200, 100, 20}
+\definecolor{codebg}{RGB}{248, 248, 250}
+\definecolor{keywordblue}{RGB}{0, 80, 200}
+\definecolor{stringorange}{RGB}{180, 80, 0}
+\definecolor{graycomment}{RGB}{120, 120, 120}
+
+\lstdefinestyle{pysmall}{
+  language=Python,
+  basicstyle=\scriptsize\ttfamily,
+  keywordstyle=\color{keywordblue}\bfseries,
+  stringstyle=\color{stringorange},
+  showstringspaces=false,
+  breaklines=true,
+  frame=single,
+  backgroundcolor=\color{codebg},
+  rulecolor=\color{gray!40},
+  numbers=left,
+  numberstyle=\tiny\color{gray!60},
+  numbersep=4pt,
+  tabsize=4,
+  morekeywords={async, await, None, True, False, self, dataclass, field,
+                Protocol, runtime_checkable, Annotated, Depends},
+}
+
+\lstdefinestyle{pytiny}{
+  language=Python,
+  basicstyle=\tiny\ttfamily,
+  keywordstyle=\color{keywordblue}\bfseries,
+  stringstyle=\color{stringorange},
+  showstringspaces=false,
+  breaklines=true,
+  frame=single,
+  backgroundcolor=\color{codebg},
+  rulecolor=\color{gray!40},
+  numbers=left,
+  numberstyle=\tiny\color{gray!60},
+  numbersep=4pt,
+  tabsize=4,
+  morekeywords={async, await, None, True, False, self, dataclass, field,
+                Protocol, runtime_checkable, Annotated, Depends},
+}
+
+\title[GenAI Transaction Processor]{Arquitectura de un Sistema GenAI\\para Estandarizacion y Analisis Conversacional\\de Transacciones Bancarias}
+\subtitle{Prueba Tecnica -- Arquitectura Hexagonal + OpenAI + FastAPI + Redis}
+\author{Candidato Senior}
+\date{\today}
+\institute{Banca Digital -- Entrevista Tecnica}
+
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{footline}{
+  \leavevmode
+  \hbox{
+    \begin{beamercolorbox}[wd=.33\paperwidth,ht=2.25ex,dp=1ex,center]{author in head/foot}
+      \usebeamerfont{author in head/foot}\insertshortauthor
+    \end{beamercolorbox}
+    \begin{beamercolorbox}[wd=.34\paperwidth,ht=2.25ex,dp=1ex,center]{title in head/foot}
+      \usebeamerfont{title in head/foot}GenAI Transaction Processor
+    \end{beamercolorbox}
+    \begin{beamercolorbox}[wd=.33\paperwidth,ht=2.25ex,dp=1ex,right]{date in head/foot}
+      \usebeamerfont{date in head/foot}\insertframenumber{} / \inserttotalframenumber\hspace*{2ex}
+    \end{beamercolorbox}
+  }
+}
+
+\begin{document}
+
+\begin{frame}
+  \titlepage
+\end{frame}
+
+\begin{frame}{Tabla de Contenidos}
+  \tableofcontents
+\end{frame}
+
+%% ============================================================
+\section{Contexto y Problema}
+%% ============================================================
+
+\begin{frame}{El Reto Tecnico}
+  \begin{columns}[T]
+    \begin{column}{0.52\textwidth}
+      \textbf{Prueba 1 -- Estandarizacion}
+      \begin{itemize}
+        \item 310 transacciones bancarias con descripciones ruidosas
+        \item Abreviaciones, errores ortograficos, IDs de folio embebidos
+        \item Transformar a: \texttt{merchant\_estandarizado}, \texttt{categoria},\\
+              \texttt{confidence}, \texttt{explicacion\_corta}
+        \item Procesamiento por lotes con cache persistente
+      \end{itemize}
+      \vspace{0.5em}
+      \textbf{Prueba 2 -- Agente Conversacional}
+      \begin{itemize}
+        \item Chat en lenguaje natural sobre el dataset resultante
+        \item Respuestas sustentadas en datos reales (no alucinaciones)
+        \item Memoria de sesion de corto plazo
+        \item Retornar las queries ejecutadas para el frontend
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.45\textwidth}
+      \textbf{Ejemplos de entrada ruidosa:}
+      \begin{block}{}
+        \scriptsize
+        \ttfamily
+        MCDONALDS AUTH 329258 SLP MXN\\
+        UBERBV\\
+        OXXO GAS FOLIO 319684\\
+        MERC LIBRE MX FOLIO 322955\\
+        NETFLIX.COM\\
+        AMZN MKTP MX*AB3X9
+      \end{block}
+      \vspace{0.5em}
+      \textbf{Salida esperada:}
+      \begin{table}
+        \tiny
+        \begin{tabular}{ll}
+          \toprule
+          \textbf{Campo} & \textbf{Tipo} \\
+          \midrule
+          merchant\_estandarizado & string \\
+          categoria & enum (10 valores) \\
+          confidence & float [0,1] \\
+          explicacion\_corta & string \\
+          \bottomrule
+        \end{tabular}
+      \end{table}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{Dataset de Entrada}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \textbf{Caracteristicas del dataset:}
+      \begin{itemize}
+        \item \textbf{310 registros} transaccionales
+        \item Columnas: \texttt{id\_transaccion}, \texttt{descripcion\_original},\\
+              \texttt{monto}, \texttt{canal}, \texttt{pais}, \texttt{fecha}
+        \item Montos: \$49.36 -- \$11,969.38 MXN
+        \item Canales: APP, POS, ECOM, DOM, SPEI
+        \item Paises: MX, US, NL, SG
+      \end{itemize}
+      \vspace{0.5em}
+      \textbf{Retos de calidad:}
+      \begin{itemize}
+        \item Descripciones sin formato estandar
+        \item Mezcla de idiomas (EN/ES)
+        \item Numeros de folio y codigos de autorizacion embebidos
+        \item Abreviaciones ambiguas (\texttt{UBERBV}, \texttt{AMZN})
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \begin{block}{Distribucion de canales}
+        \centering
+        \begin{tikzpicture}[scale=0.75]
+          \foreach \canal/\pct/\angle/\color in {
+            APP/28/0/blue!60,
+            POS/35/100.8/green!60,
+            ECOM/22/226.8/orange!60,
+            DOM/8/306.0/red!60,
+            SPEI/7/334.8/purple!60
+          }{
+            \draw[\color, fill=\color!80, thick]
+              (0,0) -- (\angle:1.2) arc (\angle:\angle+\pct*3.6:1.2) -- cycle;
+          }
+          \node[font=\tiny] at (0:1.6) {APP};
+          \node[font=\tiny] at (100.8:1.7) {POS};
+          \node[font=\tiny] at (226.8:1.7) {ECOM};
+          \node[font=\tiny] at (306.0:1.7) {DOM};
+          \node[font=\tiny] at (334.8:1.7) {SPEI};
+        \end{tikzpicture}
+      \end{block}
+      \vspace{0.3em}
+      \begin{alertblock}{Requerimiento critico}
+        El servicio debe ser \textbf{rapido}, \textbf{reproducible}
+        y resistente a fallos de la API del LLM y del cache.
+      \end{alertblock}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{Requerimientos Funcionales y No Funcionales}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \textbf{Funcionales (obligatorios):}
+      \begin{enumerate}\small
+        \item Leer CSV de entrada
+        \item Llamar LLM via API con output estructurado
+        \item Validar y persistir resultados
+        \item Chat conversacional sobre dataset
+        \item Separacion interpretacion / ejecucion de queries
+        \item Manejo de preguntas ambiguas
+        \item \textbf{Cache de respuestas}
+        \item \textbf{Medicion de calidad sobre muestra}
+        \item \textbf{Memoria corta de conversacion}
+        \item \textbf{Validaciones anti-alucinacion}
+        \item \textbf{Interfaz usable (CLI + REST API)}
+      \end{enumerate}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \textbf{No funcionales:}
+      \begin{itemize}\small
+        \item Arquitectura Hexagonal estricta
+        \item Zero comentarios en codigo
+        \item Manejo exhaustivo de errores
+        \item Respuesta estructurada para frontend\\
+              (incluye queries ejecutadas como metadata)
+        \item Logging estructurado JSON
+        \item Health check de dependencias
+        \item Configuracion via variables de entorno
+        \item Connection pooling en Redis
+        \item Retry con backoff exponencial
+      \end{itemize}
+      \begin{exampleblock}{Stack tecnologico}
+        \small
+        Python 3.11 \textbullet{} OpenAI API \textbullet{} FastAPI\\
+        Redis \textbullet{} Pandas \textbullet{} Tenacity \textbullet{} Pydantic v2
+      \end{exampleblock}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+%% ============================================================
+\section{Arquitectura Hexagonal}
+%% ============================================================
+
+\begin{frame}{Fundamento Teorico: Puertos y Adaptadores}
+  \begin{columns}[T]
+    \begin{column}{0.55\textwidth}
+      La \textbf{Arquitectura Hexagonal} \cite{cockburn2005hexagonal} propone que la
+      logica de negocio sea el nucleo del sistema, rodeada de ``puertos'' (interfaces abstractas)
+      que la conectan con el mundo exterior a traves de ``adaptadores'' intercambiables.
+      \vspace{0.5em}
+
+      \textbf{Principio fundamental} \cite{martin2017clean}:
+      \begin{block}{Regla de dependencia}
+        Las dependencias de codigo fuente solo pueden apuntar hacia adentro.
+        Ningun elemento de una capa interna puede saber nada sobre una capa externa.
+      \end{block}
+      \vspace{0.4em}
+      \textbf{Beneficios clave:}
+      \begin{itemize}
+        \item Intercambio de adaptadores sin tocar logica de negocio
+        \item Testeabilidad: el dominio se prueba sin Redis, sin OpenAI
+        \item Aislamiento: un fallo en Redis no debe romper la logica de estandarizacion
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.42\textwidth}
+      \begin{tikzpicture}[font=\tiny, scale=0.88]
+        \fill[infraorange!18, draw=infraorange, thick, rounded corners=6pt]
+          (-3.2,-2.6) rectangle (3.2,2.6);
+        \node[anchor=north west, color=infraorange!80!black, font=\scriptsize\bfseries]
+          at (-3.0, 2.4) {Infrastructure};
+
+        \fill[appgreen!18, draw=appgreen, thick, rounded corners=4pt]
+          (-2.1,-1.7) rectangle (2.1,1.7);
+        \node[anchor=north west, color=appgreen!70!black, font=\scriptsize\bfseries]
+          at (-1.9, 1.5) {Application};
+
+        \fill[domainblue!18, draw=domainblue, thick, rounded corners=3pt]
+          (-1.1,-0.85) rectangle (1.1,0.85);
+        \node[color=domainblue!80!black, font=\scriptsize\bfseries, align=center]
+          at (0, 0) {Domain\\Models\\Ports};
+
+        \node[align=center] at (-2.7, 1.1) {FastAPI\\Routers};
+        \node[align=center] at (2.7, 1.1) {OpenAI\\Client};
+        \node[align=center] at (-2.7, -1.1) {Redis\\Adapters};
+        \node[align=center] at (2.7, -1.1) {Pandas\\Engine};
+        \node[align=center] at (0, -2.2) {CSV Repository};
+
+        \node[align=center] at (-1.6, 0.3) {Std\\Batch};
+        \node[align=center] at (1.6, 0.3) {Agent\\Chat};
+
+        \draw[-{Stealth[length=4pt]}, gray!70]
+          (-2.3, 0.85) -- (-1.5, 0.5);
+        \draw[-{Stealth[length=4pt]}, gray!70]
+          (2.3, 0.85) -- (1.5, 0.5);
+        \draw[-{Stealth[length=4pt]}, gray!70]
+          (-1.5, 0.2) -- (-1.2, 0.1);
+        \draw[-{Stealth[length=4pt]}, gray!70]
+          (1.5, 0.2) -- (1.2, 0.1);
+
+        \node[font=\tiny\itshape, align=center] at (0, -3.0) {};
+      \end{tikzpicture}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{Principio de Inversion de Dependencias}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \textbf{Sin inversion de dependencias (incorrecto):}
+      \vspace{0.3em}
+      \begin{tikzpicture}[font=\scriptsize, node distance=0.8cm]
+        \node[draw, fill=infraorange!20, rounded corners, minimum width=2.8cm]
+          (uc) {Use Case};
+        \node[draw, fill=red!20, rounded corners, minimum width=2.8cm, below of=uc]
+          (oai) {OpenAI Client (concreto)};
+        \node[draw, fill=red!20, rounded corners, minimum width=2.8cm, below of=oai]
+          (redis) {Redis Store (concreto)};
+        \draw[-{Stealth}, thick, red] (uc) -- (oai);
+        \draw[-{Stealth}, thick, red] (oai) -- (redis);
+        \node[font=\tiny, color=red, right of=uc, xshift=0.8cm] {acoplado};
+      \end{tikzpicture}
+      \vspace{0.5em}
+
+      Cambiar OpenAI por otro LLM requiere modificar el caso de uso.
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \textbf{Con inversion de dependencias (correcto):}
+      \vspace{0.3em}
+      \begin{tikzpicture}[font=\scriptsize, node distance=0.8cm]
+        \node[draw, fill=appgreen!20, rounded corners, minimum width=2.8cm]
+          (uc) {Use Case};
+        \node[draw, fill=domainblue!20, rounded corners, minimum width=2.8cm, below of=uc]
+          (port) {LLMPort (Protocol)};
+        \node[draw, fill=infraorange!20, rounded corners, minimum width=2.8cm, below of=port]
+          (oai) {OpenAILLMClient};
+        \draw[-{Stealth}, thick, appgreen] (uc) -- (port)
+          node[midway, right, font=\tiny] {usa};
+        \draw[-{Stealth}, thick, infraorange] (oai) -- (port)
+          node[midway, right, font=\tiny] {implementa};
+      \end{tikzpicture}
+      \vspace{0.3em}
+
+      El caso de uso solo conoce \texttt{LLMPort}.\\
+      Intercambiar OpenAI por Claude o Gemini:
+      \textbf{cero cambios en Application o Domain}.
+    \end{column}
+  \end{columns}
+  \vspace{0.5em}
+  \begin{alertblock}{Implementacion en Python}
+    Los puertos se implementan como \texttt{typing.Protocol} con \texttt{@runtime\_checkable},
+    logrando duck typing estructural sin herencia, alineado con el principio DIP de SOLID
+    \cite{martin2017clean}.
+  \end{alertblock}
+\end{frame}
+
+\begin{frame}{Estructura de Directorios}
+  \begin{columns}[T]
+    \begin{column}{0.33\textwidth}
+      \textbf{\color{domainblue}domain/}
+      \begin{itemize}
+        \item[\texttt{>}] \texttt{errors.py}
+        \item[\texttt{>}] \textbf{models/}
+          \begin{itemize}
+            \item[\texttt{-}] \texttt{transaction.py}
+            \item[\texttt{-}] \texttt{conversation.py}
+            \item[\texttt{-}] \texttt{analysis.py}
+          \end{itemize}
+        \item[\texttt{>}] \textbf{ports/}
+          \begin{itemize}
+            \item[\texttt{-}] \texttt{llm\_port.py}
+            \item[\texttt{-}] \texttt{cache\_port.py}
+            \item[\texttt{-}] \texttt{dataset\_query\_port.py}
+            \item[\texttt{-}] \texttt{transaction\_repo\_port.py}
+            \item[\texttt{-}] \texttt{session\_repo\_port.py}
+          \end{itemize}
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.33\textwidth}
+      \textbf{\color{appgreen}application/}
+      \begin{itemize}
+        \item[\texttt{>}] \textbf{standardization/}
+          \begin{itemize}
+            \item[\texttt{-}] \texttt{standardize\_batch.py}
+            \item[\texttt{-}] \texttt{quality\_assessor.py}
+          \end{itemize}
+        \item[\texttt{>}] \textbf{conversation/}
+          \begin{itemize}
+            \item[\texttt{-}] \texttt{conversational\_agent.py}
+            \item[\texttt{-}] \texttt{session\_manager.py}
+          \end{itemize}
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.33\textwidth}
+      \textbf{\color{infraorange}infrastructure/}
+      \begin{itemize}
+        \item[\texttt{>}] \textbf{llm/}
+          \begin{itemize}
+            \item[\texttt{-}] \texttt{openai\_client.py}
+            \item[\texttt{-}] \texttt{prompt\_builder.py}
+          \end{itemize}
+        \item[\texttt{>}] \textbf{persistence/}
+          \begin{itemize}
+            \item[\texttt{-}] \texttt{csv\_transaction\_repo.py}
+            \item[\texttt{-}] \texttt{redis\_cache\_store.py}
+            \item[\texttt{-}] \texttt{redis\_session\_repo.py}
+          \end{itemize}
+        \item[\texttt{>}] \textbf{dataset/}
+          \begin{itemize}
+            \item[\texttt{-}] \texttt{pandas\_query\_engine.py}
+          \end{itemize}
+        \item[\texttt{>}] \textbf{api/}
+          \begin{itemize}
+            \item[\texttt{-}] \texttt{main.py}, \texttt{dependencies.py}
+            \item[\texttt{-}] \texttt{routers/}, \texttt{schemas/}
+            \item[\texttt{-}] \texttt{middleware/}
+          \end{itemize}
+        \item[\texttt{>}] \textbf{cli/} \texttt{main.py}
+        \item[\texttt{>}] \texttt{config.py}
+      \end{itemize}
+    \end{column}
+  \end{columns}
+  \vspace{0.3em}
+  \begin{block}{}
+    \centering\small
+    \textbf{44 archivos Python} -- 0 comentarios -- 0 emojis -- sin dependencias circulares entre capas
+  \end{block}
+\end{frame}
+
+%% ============================================================
+\section{Capa de Dominio}
+%% ============================================================
+
+\begin{frame}[fragile]{Puertos Abstractos: LLMPort}
+  El puerto abstracto define el contrato que cualquier cliente LLM debe cumplir.
+  Se usa \texttt{typing.Protocol} de Python 3.8+ \cite{pydantic2024}, que permite
+  \textit{structural subtyping} sin herencia explicita.
+
+  \begin{lstlisting}[style=pysmall]
+from typing import Protocol, runtime_checkable
+from src.domain.models.analysis import LLMToolResponse
+
+@runtime_checkable
+class LLMPort(Protocol):
+    async def complete_json(
+        self,
+        messages: list[dict],
+        response_schema: dict,
+    ) -> dict: ...
+
+    async def complete_with_tools(
+        self,
+        messages: list[dict],
+        tools: list[dict],
+    ) -> LLMToolResponse: ...
+
+    async def complete(self, messages: list[dict]) -> str: ...
+
+    async def health_check(self) -> bool: ...
+  \end{lstlisting}
+
+  \begin{alertblock}{Por que Protocol y no ABC?}
+    \texttt{Protocol} permite duck typing estructural: si \texttt{OpenAILLMClient}
+    implementa los metodos correctos, satisface el puerto \textbf{sin declarar herencia}.
+    Esto reduce el acoplamiento incluso en la capa de infraestructura.
+  \end{alertblock}
+\end{frame}
+
+\begin{frame}[fragile]{Entidades del Dominio}
+  \begin{columns}[T]
+    \begin{column}{0.5\textwidth}
+      \textbf{Entidades de transaccion:}
+      \begin{lstlisting}[style=pytiny]
+@dataclass(frozen=True)
+class RawTransaction:
+    id_transaccion: str
+    descripcion_original: str
+    monto: float
+    canal: str
+    pais: str
+    fecha: datetime
+
+@dataclass(frozen=True)
+class StandardizedTransaction:
+    id_transaccion: str
+    descripcion_original: str
+    monto: float
+    canal: str
+    pais: str
+    fecha: datetime
+    merchant_estandarizado: str
+    categoria: str
+    confidence: float
+    explicacion_corta: str
+    from_cache: bool = False
+      \end{lstlisting}
+    \end{column}
+    \begin{column}{0.47\textwidth}
+      \textbf{Modelo de respuesta del agente:}
+      \begin{lstlisting}[style=pytiny]
+@dataclass(frozen=True)
+class QueryResult:
+    tool_name: str
+    parameters: dict
+    data: list[dict]
+    row_count: int
+    columns: list[str]
+
+@dataclass(frozen=True)
+class AnalysisResponse:
+    session_id: str
+    answer: str
+    queries_executed: list[QueryResult]
+    is_out_of_scope: bool = False
+      \end{lstlisting}
+      \vspace{0.3em}
+      \begin{block}{Diseno frozen}
+        \texttt{frozen=True} garantiza inmutabilidad.
+        Los dataclasses de dominio no dependen de
+        Pydantic ni de ningun framework externo.
+      \end{block}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}[fragile]{Jerarquia de Errores Tipados}
+  Se define una jerarquia de excepciones de dominio que mapea cada tipo de fallo
+  a una clase especifica, permitiendo que los routers HTTP decidan el codigo de
+  respuesta correctamente sin exponerse a detalles de infraestructura.
+
+  \begin{columns}[T]
+    \begin{column}{0.5\textwidth}
+      \begin{lstlisting}[style=pytiny]
+class DomainError(Exception):
+    def __init__(
+        self,
+        message: str,
+        context: dict | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.context = context or {}
+
+class LLMError(DomainError): pass
+class LLMRateLimitError(LLMError): pass
+class LLMTimeoutError(LLMError): pass
+class LLMValidationError(LLMError): pass
+
+class CacheError(DomainError): pass
+class CacheUnavailableError(CacheError): pass
+
+class DatasetError(DomainError): pass
+class DatasetNotFoundError(DatasetError): pass
+class DatasetColumnError(DatasetError): pass
+class DatasetToolError(DatasetError): pass
+
+class OutOfScopeError(DomainError): pass
+class SessionNotFoundError(DomainError): pass
+      \end{lstlisting}
+    \end{column}
+    \begin{column}{0.46\textwidth}
+      \textbf{Mapeo en routers FastAPI:}
+      \begin{table}
+        \tiny
+        \begin{tabular}{ll}
+          \toprule
+          \textbf{Excepcion} & \textbf{HTTP} \\
+          \midrule
+          DatasetNotFoundError & 404 Not Found \\
+          LLMRateLimitError & 502 Bad Gateway \\
+          LLMTimeoutError & 502 Bad Gateway \\
+          DatasetColumnError & 422 Unprocessable \\
+          CacheUnavailableError & 503 Unavailable \\
+          RepositoryError & 422 Unprocessable \\
+          DomainError (base) & 422 Unprocessable \\
+          Exception (base) & 500 Internal Error \\
+          \bottomrule
+        \end{tabular}
+      \end{table}
+      \vspace{0.4em}
+      \begin{alertblock}{Campo \texttt{context}}
+        Cada excepcion lleva un dict \texttt{context} con
+        datos de diagnostico (nombre de columna invalida,
+        ID de transaccion fallida, etc.) que se loguean
+        pero \textbf{no se exponen al cliente en produccion}.
+      \end{alertblock}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}[fragile]{Configuracion Tipada: pydantic-settings}
+  \begin{columns}[T]
+    \begin{column}{0.55\textwidth}
+      \begin{lstlisting}[style=pytiny]
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, field_validator
+from functools import lru_cache
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+    )
+    openai_api_key: str = Field(..., min_length=1)
+    openai_standardization_model: str = "gpt-4o-mini"
+    openai_conversation_model: str = "gpt-4o"
+    openai_max_retries: int = Field(default=3, ge=1, le=10)
+
+    redis_url: str = "redis://localhost:6379/0"
+    redis_cache_ttl_seconds: int = Field(default=86400, ge=60)
+    redis_session_ttl_seconds: int = Field(default=3600, ge=60)
+
+    batch_size: int = Field(default=10, ge=1, le=50)
+    batch_concurrency: int = Field(default=5, ge=1, le=20)
+
+    @field_validator("log_level")
+    @classmethod
+    def validate_log_level(cls, v: str) -> str:
+        allowed = {"DEBUG","INFO","WARNING","ERROR"}
+        if v.upper() not in allowed:
+            raise ValueError(f"Must be one of {allowed}")
+        return v.upper()
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
+      \end{lstlisting}
+    \end{column}
+    \begin{column}{0.42\textwidth}
+      \textbf{Por que pydantic-settings?} \cite{pydantic2024}
+      \begin{itemize}\small
+        \item Validacion automatica al arrancar el proceso
+        \item Si \texttt{OPENAI\_API\_KEY} no esta definida,
+              falla rapido con un error descriptivo antes de
+              servir ninguna peticion
+        \item \texttt{Field(ge=1, le=50)} impone constraints en
+              valores de configuracion numerica
+        \item \texttt{@lru\_cache} garantiza una unica instancia
+              de \texttt{Settings} en toda la aplicacion
+              (patron Singleton sin estado global mutable)
+      \end{itemize}
+      \vspace{0.4em}
+      \begin{exampleblock}{Variables de entorno}
+        \scriptsize
+        \texttt{OPENAI\_API\_KEY=sk-...}\\
+        \texttt{OPENAI\_STANDARDIZATION\_MODEL=gpt-4o-mini}\\
+        \texttt{OPENAI\_CONVERSATION\_MODEL=gpt-4o}\\
+        \texttt{REDIS\_URL=redis://localhost:6379/0}\\
+        \texttt{BATCH\_CONCURRENCY=5}
+      \end{exampleblock}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+%% ============================================================
+\section{Capa de Aplicacion}
+%% ============================================================
+
+\begin{frame}{Los Cuatro Casos de Uso}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \begin{block}{StandardizeBatchUseCase}
+        \small
+        Orquesta la estandarizacion de todas las transacciones.
+        Primero consulta cache por hash SHA-256; solo llama al
+        LLM para los registros no cacheados. Usa \texttt{asyncio.Semaphore}
+        para limitar la concurrencia. Valida y normaliza cada
+        respuesta del LLM. Persiste el resultado en CSV y en cache.
+      \end{block}
+      \vspace{0.4em}
+      \begin{block}{AssessQualityUseCase}
+        \small
+        Toma una muestra aleatoria del dataset estandarizado.
+        Para cada registro muestreado, le pide al LLM que
+        re-evalye la calidad de la estandarizacion (score 0--1).
+        Computa percentiles, distribucion de categorias y
+        tasa de confianza baja.
+      \end{block}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \begin{block}{ConversationalQueryUseCase}
+        \small
+        Maneja un turno del chat. Carga el historial de sesion
+        desde Redis, construye los mensajes con contexto, invoca
+        al LLM con tools disponibles, ejecuta cada tool sobre
+        el \texttt{PandasQueryEngine}, itera hasta respuesta final
+        (max 3 rondas), guarda el historial actualizado.
+      \end{block}
+      \vspace{0.4em}
+      \begin{block}{SessionMemoryUseCase}
+        \small
+        Abstrae el ciclo de vida de una sesion: get-or-create,
+        append de mensajes, save atomico. Proporciona
+        \texttt{get\_recent\_messages(max\_turns=10)} para
+        controlar el tamano del contexto enviado al LLM.
+      \end{block}
+    \end{column}
+  \end{columns}
+  \vspace{0.4em}
+  \begin{alertblock}{Observacion arquitectural}
+    Ningun caso de uso importa \texttt{openai}, \texttt{redis}, \texttt{pandas} ni
+    \texttt{fastapi}. Solo interactua con los puertos abstractos del dominio.
+  \end{alertblock}
+\end{frame}
+
+\begin{frame}[fragile]{StandardizeBatchUseCase: Algoritmo de Cache}
+  \begin{lstlisting}[style=pytiny]
+CACHE_PREFIX = "std:v1:"
+
+@staticmethod
+def _cache_key(tx: RawTransaction) -> str:
+    canonical = f"{tx.descripcion_original}|{tx.monto}|{tx.canal}|{tx.pais}"
+    digest = hashlib.sha256(canonical.encode()).hexdigest()
+    return f"{CACHE_PREFIX}{digest}"
+
+async def execute(self, input_path: str, output_path: str) -> BatchResult:
+    raw_transactions = await self._repo.load_raw(input_path)
+    cached_map: dict[str, StandardizedTransaction] = {}
+    uncached_transactions: list[RawTransaction] = []
+
+    for tx, key in zip(raw_transactions, [self._cache_key(t) for t in raw_transactions]):
+        try:
+            cached = await self._cache.get(key)
+            if cached is not None:
+                cached_map[tx.id_transaccion] = self._build_from_cache(tx, cached)
+            else:
+                uncached_transactions.append(tx)
+        except CacheUnavailableError:
+            logger.warning("cache_unavailable_fallback", tx_id=tx.id_transaccion)
+            uncached_transactions.append(tx)   # fail-open: continua sin cache
+  \end{lstlisting}
+
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \begin{block}{Por que SHA-256?}
+        \small La llave del cache es el hash del contenido semantico
+        de la transaccion (descripcion + monto + canal + pais),
+        garantizando \textbf{idempotencia}: la misma transaccion
+        siempre produce la misma llave, independientemente del
+        ID o la fecha.
+      \end{block}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \begin{alertblock}{Patron fail-open}
+        \small Si Redis no esta disponible, \texttt{CacheUnavailableError}
+        se captura y la transaccion se agrega a la lista de no-cacheadas.
+        El servicio \textbf{nunca falla por un error de cache}.
+      \end{alertblock}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}[fragile]{StandardizeBatchUseCase: Procesamiento Concurrente}
+  \begin{lstlisting}[style=pytiny]
+class StandardizeBatchUseCase:
+    def __init__(self, ..., batch_size: int = 10, concurrency: int = 5) -> None:
+        self._semaphore = asyncio.Semaphore(concurrency)   # max 5 llamadas paralelas a OpenAI
+
+    async def _process_single(self, tx: RawTransaction) -> StandardizedTransaction:
+        async with self._semaphore:                          # adquiere slot de concurrencia
+            messages = [
+                {"role": "system", "content": STANDARDIZATION_SYSTEM_PROMPT},
+                {"role": "user",   "content": build_standardization_user_message(tx)},
+            ]
+            raw_result = await self._llm.complete_json(messages, STANDARDIZATION_SCHEMA)
+            validated  = self._validate_and_normalize(raw_result, tx)
+
+            cache_payload = {
+                "merchant_estandarizado": validated.merchant_estandarizado,
+                "categoria":              validated.categoria,
+                "confidence":             validated.confidence,
+                "explicacion_corta":      validated.explicacion_corta,
+            }
+            try:
+                await self._cache.set(self._cache_key(tx), cache_payload)
+            except CacheUnavailableError:
+                logger.warning("cache_set_failed", tx_id=tx.id_transaccion)
+            return validated
+
+    async def _run_batches(self, uncached: list[RawTransaction]) -> dict:
+        batches = [uncached[i:i+self._batch_size] for i in range(0, len(uncached), self._batch_size)]
+        for batch in batches:
+            results = await asyncio.gather(*[self._process_single(tx) for tx in batch],
+                                           return_exceptions=True)
+  \end{lstlisting}
+
+  \begin{block}{asyncio.Semaphore para rate limiting}
+    \small Controla la concurrencia maxima sin bloquear el event loop.
+    Con \texttt{concurrency=5}, hasta 5 peticiones HTTP a OpenAI corren simultaneamente.
+    Los lotes de 10 se procesan 5 en paralelo, luego los 5 restantes.
+    \texttt{return\_exceptions=True} impide que un fallo individual cancele el lote completo.
+  \end{block}
+\end{frame}
+
+\begin{frame}[fragile]{StandardizeBatchUseCase: Validacion de Respuesta LLM}
+  Un LLM puede devolver datos malformados. La validacion normaliza los casos ambiguos
+  en lugar de propagar errores inesperados.
+
+  \begin{lstlisting}[style=pytiny]
+@staticmethod
+def _validate_and_normalize(raw: dict, tx: RawTransaction) -> StandardizedTransaction:
+    merchant = str(raw.get("merchant_estandarizado", "")).strip()
+    if not merchant:
+        raise LLMValidationError("merchant_estandarizado is empty",
+                                 context={"tx_id": tx.id_transaccion})
+
+    categoria = str(raw.get("categoria", "")).strip()
+    if categoria not in VALID_CATEGORIES:
+        logger.warning("invalid_category_fallback", received=categoria, tx_id=tx.id_transaccion)
+        categoria = "Otros"               # fallback seguro en lugar de error
+
+    try:
+        confidence = float(raw.get("confidence", 0.0))
+        confidence = max(0.0, min(1.0, confidence))   # clamp al rango valido
+    except (TypeError, ValueError):
+        confidence = 0.0
+
+    explicacion = str(raw.get("explicacion_corta", "")).strip()[:500]  # limite de longitud
+
+    return StandardizedTransaction(
+        id_transaccion=tx.id_transaccion, descripcion_original=tx.descripcion_original,
+        monto=tx.monto, canal=tx.canal, pais=tx.pais, fecha=tx.fecha,
+        merchant_estandarizado=merchant, categoria=categoria,
+        confidence=confidence, explicacion_corta=explicacion, from_cache=False,
+    )
+  \end{lstlisting}
+
+  \begin{block}{Estrategia de normalizacion}
+    \small \texttt{merchant} vacio $\to$ excepcion (dato esencial).
+    \texttt{categoria} invalida $\to$ fallback a ``Otros'' con log de warning.
+    \texttt{confidence} fuera de rango $\to$ clamp a [0,1] silencioso.
+    \texttt{explicacion} demasiado larga $\to$ truncada a 500 chars.
+  \end{block}
+\end{frame}
+
+%% ============================================================
+\section{Infraestructura: OpenAI}
+%% ============================================================
+
+\begin{frame}{Eleccion de Modelos y Modo de Uso}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \textbf{Dos modelos, dos propositos:}
+      \vspace{0.4em}
+      \begin{table}
+        \small
+        \begin{tabular}{lll}
+          \toprule
+          \textbf{Tarea} & \textbf{Modelo} & \textbf{Razon} \\
+          \midrule
+          Estandarizacion & gpt-4o-mini & Costo, velocidad \\
+          Calidad & gpt-4o-mini & Evaluacion simple \\
+          Chat agente & gpt-4o & Mejor razonamiento \\
+          Sintesis final & gpt-4o & Respuesta natural \\
+          \bottomrule
+        \end{tabular}
+      \end{table}
+      \vspace{0.4em}
+      \textbf{Por que SDK nativo y no LangChain?}
+      \begin{itemize}\small
+        \item Control total del ciclo agentico
+        \item Menor superficie de errores opacos
+        \item Trazabilidad directa de \texttt{tool\_calls}
+        \item Sin overhead de abstracciones innecesarias para este scope
+        \item Mas facil de depurar: se ve exactamente que se manda a la API
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \textbf{Tres modos de llamada al LLM:}
+      \vspace{0.4em}
+      \begin{block}{\texttt{complete\_json()}}
+        \small Usa \texttt{response\_format=\{type: json\_object\}}
+        \cite{openai2024structured}. Garantiza que el modelo devuelve
+        JSON valido. Temperatura = 0.1 para maximizar consistencia.
+        Usado en estandarizacion y evaluacion de calidad.
+      \end{block}
+      \vspace{0.3em}
+      \begin{block}{\texttt{complete\_with\_tools()}}
+        \small Usa \texttt{tools=[...]} con \texttt{tool\_choice=auto}.
+        El modelo puede llamar una o varias herramientas o responder
+        directamente. Temperatura = 0.0 (determinismo maximo).
+        Usado por el agente conversacional.
+      \end{block}
+      \vspace{0.3em}
+      \begin{block}{\texttt{complete()}}
+        \small Completado simple para la sintesis final de respuesta.
+        Temperatura = 0.2 para naturalidad. Sin tools disponibles.
+      \end{block}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}[fragile]{Retry con Backoff Exponencial: Tenacity}
+  Las APIs de LLM son servicios externos con rate limits y fallos transitorios.
+  \texttt{tenacity} \cite{tenacity2024} implementa reintentos automaticos con
+  backoff exponencial sin contaminar la logica de negocio.
+
+  \begin{lstlisting}[style=pysmall]
+from tenacity import (retry, stop_after_attempt, wait_exponential,
+                      retry_if_exception_type, before_sleep_log)
+from openai import RateLimitError, APIConnectionError
+
+def _make_retry_decorator(self):
+    return retry(
+        stop=stop_after_attempt(self._max_retries),          # max 3 intentos
+        wait=wait_exponential(multiplier=1, min=2, max=30),  # 2s, 4s, 8s... tope 30s
+        retry=retry_if_exception_type((RateLimitError, APIConnectionError)),
+        before_sleep=before_sleep_log(logging.getLogger(__name__), logging.WARNING),
+        reraise=True,
+    )
+
+async def complete_json(self, messages: list[dict], response_schema: dict) -> dict:
+    @self._make_retry_decorator()
+    async def _call() -> dict:
+        try:
+            response = await self._client.chat.completions.create(...)
+            ...
+        except RateLimitError as exc:
+            raise LLMRateLimitError(f"Rate limit exceeded: {exc}")   # reintentable
+        except APITimeoutError as exc:
+            raise LLMTimeoutError(f"Request timed out: {exc}")       # no reintentable
+        except APIStatusError as exc:
+            raise LLMError(f"API error {exc.status_code}: {exc.message}")
+    return await _call()
+  \end{lstlisting}
+
+  \begin{exampleblock}{Por que solo reintentar RateLimitError y ConnectionError?}
+    \small Un \texttt{APITimeoutError} puede significar que el request se proceso en el backend
+    pero la respuesta llego tarde. Reintentar ciegamente duplicaria operaciones.
+    Los errores de autenticacion (401) o contenido (400) no mejoran con reintentos.
+  \end{exampleblock}
+\end{frame}
+
+\begin{frame}[fragile]{Prompt Engineering para Estandarizacion}
+  \begin{columns}[T]
+    \begin{column}{0.5\textwidth}
+      \textbf{System prompt:}
+      \begin{lstlisting}[style=pytiny]
+STANDARDIZATION_SYSTEM_PROMPT = f"""
+You are a financial transaction
+standardization expert for a
+Latin American bank.
+
+Available categories:
+{', '.join(sorted(VALID_CATEGORIES))}
+
+Rules:
+- merchant_estandarizado: Clean
+  merchant name in proper case.
+  Remove transaction IDs and noise.
+- categoria: Exactly one of the
+  available categories.
+- confidence: Float 0.0 to 1.0.
+- explicacion_corta: One short
+  sentence in Spanish.
+
+Return ONLY a valid JSON object
+with exactly these four fields."""
+      \end{lstlisting}
+    \end{column}
+    \begin{column}{0.47\textwidth}
+      \textbf{User message por transaccion:}
+      \begin{lstlisting}[style=pytiny]
+def build_standardization_user_message(
+    tx: RawTransaction,
+) -> str:
+    return (
+        f"Standardize this transaction:\n"
+        f"- description: "
+        f"  {tx.descripcion_original}\n"
+        f"- amount: {tx.monto}\n"
+        f"- channel: {tx.canal}\n"
+        f"- country: {tx.pais}\n"
+        f"- date: {tx.fecha.isoformat()}"
+    )
+      \end{lstlisting}
+      \vspace{0.3em}
+      \begin{block}{Decisiones de prompt}
+        \small
+        \textbf{Temperatura 0.1}: reduce variabilidad
+        en el mapeo de categorias.\\
+        \textbf{Categorias en el sistema}: el modelo
+        no puede inventar categorias fuera del enum.\\
+        \textbf{JSON forzado}: \texttt{response\_format}
+        elimina markdown, texto extra y explicaciones.
+      \end{block}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+%% ============================================================
+\section{Infraestructura: Redis}
+%% ============================================================
+
+\begin{frame}{Redis: Doble Rol en el Sistema}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \begin{block}{Rol 1: Cache de Estandarizaciones}
+        \small
+        \textbf{Llave:} \texttt{std:v1:\{sha256(desc|monto|canal|pais)\}}\\
+        \textbf{Valor:} JSON con los 4 campos de estandarizacion\\
+        \textbf{TTL:} 86400 segundos (24 horas, configurable)\\[0.3em]
+        Objetivo: que las segundas ejecuciones sobre el mismo
+        dataset sean instantaneas. Con 310 registros, una segunda
+        llamada completa retorna en milisegundos en lugar de minutos.\\[0.3em]
+        \textbf{Prefijo \texttt{v1}}: permite invalidar toda la cache
+        simplemente cambiando el prefijo si el prompt cambia.
+      \end{block}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \begin{block}{Rol 2: Almacen de Sesiones}
+        \small
+        \textbf{Llave:} \texttt{session:\{uuid\}}\\
+        \textbf{Valor:} JSON con lista de mensajes del historial\\
+        \textbf{TTL:} 3600 segundos (1 hora, configurable)\\[0.3em]
+        El historial se trunca a los ultimos 10 turnos
+        (\texttt{get\_recent\_messages(max\_turns=10)}) antes de enviarse
+        al LLM, controlando el tamano del contexto y el costo de tokens.\\[0.3em]
+        \textbf{TTL rolling}: cada guardado de sesion reinicia el TTL,
+        manteniendo activas las sesiones en uso.
+      \end{block}
+    \end{column}
+  \end{columns}
+  \vspace{0.5em}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \begin{exampleblock}{Connection Pooling}
+        \scriptsize
+        \texttt{ConnectionPool.from\_url(url, max\_connections=20,
+        socket\_connect\_timeout=5, socket\_timeout=5, decode\_responses=True)}\\[0.2em]
+        Pool compartido: 20 conexiones maximas, 5s timeout de socket.
+        \texttt{decode\_responses=True} evita decode manual de bytes.
+      \end{exampleblock}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \begin{exampleblock}{Separacion de pools}
+        \scriptsize
+        \texttt{RedisCacheStore} tiene su propio pool (20 conexiones).
+        \texttt{RedisSessionRepository} tiene otro pool separado (10 conexiones).
+        Esto evita que trafico de sesiones bloquee trafico de cache en picos.
+      \end{exampleblock}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}[fragile]{Redis: Implementacion del Cache Store}
+  \begin{lstlisting}[style=pysmall]
+class RedisCacheStore:
+    def __init__(self, settings: Settings) -> None:
+        self._pool = ConnectionPool.from_url(
+            settings.redis_url,
+            max_connections=20,
+            socket_connect_timeout=5,
+            socket_timeout=5,
+            decode_responses=True,
+        )
+        self._default_ttl = settings.redis_cache_ttl_seconds
+
+    def _client(self) -> Redis:
+        return Redis(connection_pool=self._pool)
+
+    async def get(self, key: str) -> Any | None:
+        try:
+            async with self._client() as client:
+                raw = await client.get(key)
+                if raw is None:
+                    return None
+                return json.loads(raw)
+        except RedisConnectionError as exc:
+            logger.warning("redis_connection_error_get", key=key, error=str(exc))
+            raise CacheUnavailableError(f"Redis unavailable: {exc}")
+        except json.JSONDecodeError:
+            return None     # dato corrupto en cache: cache miss silencioso
+
+    async def set(self, key: str, value: Any, ttl: int | None = None) -> None:
+        effective_ttl = ttl if ttl is not None else self._default_ttl
+        async with self._client() as client:
+            await client.setex(key, effective_ttl, json.dumps(value))
+  \end{lstlisting}
+
+  \begin{block}{Context manager \texttt{async with self.\_client()}}
+    \small Cada operacion abre y cierra la conexion del pool automaticamente,
+    previniendo connection leaks incluso en paths de excepcion.
+    La serialization JSON es el formato universal que permite leer los datos
+    desde cualquier cliente (Python, CLI de redis, dashboard).
+  \end{block}
+\end{frame}
+
+%% ============================================================
+\section{Infraestructura: Motor de Consultas}
+%% ============================================================
+
+\begin{frame}{PandasQueryEngine: Diseno Anti-Alucinacion}
+  \begin{columns}[T]
+    \begin{column}{0.55\textwidth}
+      \textbf{Problema}: si el agente LLM genera codigo arbitrario
+      (\texttt{exec(df.query(...))}), puede:
+      \begin{itemize}\small
+        \item Referenciar columnas que no existen
+        \item Generar expresiones con errores de sintaxis
+        \item Producir resultados no reproducibles
+        \item Representar un riesgo de seguridad (code injection)
+      \end{itemize}
+      \vspace{0.5em}
+      \textbf{Solucion}: conjunto \textbf{cerrado} de herramientas
+      con parametros fuertemente tipados via JSON Schema.
+      El LLM solo selecciona herramientas y proporciona parametros;
+      \textbf{nunca genera codigo}. El motor ejecuta operaciones
+      Pandas 100\% deterministas \cite{pandas2020}.
+
+      \vspace{0.5em}
+      \textbf{Validacion adicional en \texttt{execute\_tool}:}
+      \begin{itemize}\small
+        \item Si el LLM pasa una columna fuera de los enums,
+              se lanza \texttt{DatasetColumnError} con la lista
+              de columnas validas como contexto
+        \item Si el nombre de herramienta no existe,
+              \texttt{DatasetToolError} inmediato
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.42\textwidth}
+      \begin{table}
+        \tiny
+        \caption{Las 7 herramientas del motor}
+        \begin{tabular}{p{2.6cm}p{1.8cm}}
+          \toprule
+          \textbf{Herramienta} & \textbf{Operacion} \\
+          \midrule
+          \texttt{aggregate\_by\_column} & groupby + agg \\
+          \texttt{filter\_transactions} & mask booleana \\
+          \texttt{get\_top\_n\_entities} & nlargest/nsmallest \\
+          \texttt{get\_column\_distribution} & value\_counts \\
+          \texttt{get\_summary\_statistics} & describe global \\
+          \texttt{analyze\_by\_time\_period} & resample + groupby \\
+          \texttt{get\_low\_confidence\_transactions} & filtro confidence \\
+          \bottomrule
+        \end{tabular}
+      \end{table}
+      \vspace{0.4em}
+      \begin{alertblock}{Implementacion por despacho}
+        \scriptsize
+        \texttt{handler = getattr(self, f"\_tool\_\{name\}", None)}\\
+        Si \texttt{handler is None}: \texttt{DatasetToolError}.\\
+        Si parametros invalidos: \texttt{DatasetColumnError}.\\
+        Cada herramienta retorna \texttt{(list[dict], list[str])}.
+      \end{alertblock}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}[fragile]{Anti-Alucinacion: Enum Constraints en JSON Schema}
+  La estrategia fundamental es que el JSON Schema de cada herramienta
+  restringe los valores posibles de los parametros criticos a enums
+  explicitamente definidos \cite{openai2024functioncalling}.
+
+  \begin{lstlisting}[style=pysmall]
+{
+    "type": "function",
+    "function": {
+        "name": "aggregate_by_column",
+        "description": "Group transactions by a column and compute an aggregate metric.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "group_column": {
+                    "type": "string",
+                    "enum": ["categoria", "canal", "pais", "merchant_estandarizado"],
+                    "description": "Column to group by",
+                },
+                "agg_column": {
+                    "type": "string",
+                    "enum": ["monto", "confidence"],
+                    "description": "Numeric column to aggregate",
+                },
+                "agg_func": {
+                    "type": "string",
+                    "enum": ["sum", "count", "mean", "max", "min", "std"],
+                },
+            },
+            "required": ["group_column", "agg_column", "agg_func"],
+        },
+    },
+},
+  \end{lstlisting}
+
+  \begin{block}{Resultado}
+    \small El LLM \textbf{nunca puede generar} \texttt{"group\_column": "fecha\_transaccion"}
+    porque el JSON Schema valida los valores antes de que lleguen al \texttt{PandasQueryEngine}.
+    El campo \texttt{enum} es procesado por la API de OpenAI en su propia capa de validacion.
+  \end{block}
+\end{frame}
+
+\begin{frame}[fragile]{PandasQueryEngine: Implementacion de una Herramienta}
+  \begin{lstlisting}[style=pytiny]
+async def execute_tool(self, tool_name: str, parameters: dict) -> QueryResult:
+    if self._df is None:
+        raise DatasetNotFoundError("Dataset not loaded. Run standardization first.")
+    handler = getattr(self, f"_tool_{tool_name}", None)
+    if handler is None:
+        raise DatasetToolError(f"Unknown tool: {tool_name}",
+                               context={"tool_name": tool_name})
+    try:
+        data, columns = await asyncio.to_thread(handler, parameters)  # no bloquea el event loop
+        return QueryResult(tool_name=tool_name, parameters=parameters,
+                           data=data, row_count=len(data), columns=columns)
+    except (DatasetColumnError, DatasetToolError):
+        raise
+    except Exception as exc:
+        raise DatasetToolError(f"Tool execution failed: {exc}",
+                               context={"tool_name": tool_name, "parameters": parameters})
+
+def _tool_aggregate_by_column(self, params: dict) -> tuple[list[dict], list[str]]:
+    group_col = params["group_column"]
+    agg_col   = params["agg_column"]
+    agg_func  = params["agg_func"]
+    self._assert_column(group_col)                  # doble validacion defensiva
+    self._assert_column(agg_col)
+    if agg_func == "count":
+        result = self._df.groupby(group_col)[agg_col].count().reset_index()
+    else:
+        result = self._df.groupby(group_col)[agg_col].agg(agg_func).reset_index()
+    result.columns = [group_col, f"{agg_func}_{agg_col}"]
+    result = result.sort_values(f"{agg_func}_{agg_col}", ascending=False)
+    result[f"{agg_func}_{agg_col}"] = result[f"{agg_func}_{agg_col}"].round(4)
+    return result.to_dict(orient="records"), list(result.columns)
+  \end{lstlisting}
+
+  \begin{block}{\texttt{asyncio.to\_thread}}
+    \small Pandas opera de forma sincrona (GIL). \texttt{asyncio.to\_thread} ejecuta
+    la operacion en un thread del pool de workers sin bloquear el event loop de FastAPI,
+    manteniendo la capacidad de servir otras peticiones concurrentemente.
+  \end{block}
+\end{frame}
+
+%% ============================================================
+\section{Agente Conversacional: Patron ReAct}
+%% ============================================================
+
+\begin{frame}{Patron ReAct: Razonar + Actuar}
+  El agente conversacional implementa el patron \textbf{ReAct}
+  \cite{yao2023react}: el LLM alterna entre razonamiento y
+  ejecucion de acciones (herramientas) en un ciclo iterativo.
+
+  \begin{columns}[T]
+    \begin{column}{0.5\textwidth}
+      \begin{tikzpicture}[font=\scriptsize, node distance=0.7cm,
+        box/.style={draw, rounded corners, minimum width=3cm, minimum height=0.55cm,
+                    fill=blue!10, align=center},
+        decision/.style={draw, diamond, aspect=2.2, fill=orange!15,
+                         minimum width=2.2cm, align=center, font=\tiny},
+        arr/.style={-{Stealth[length=4pt]}, thick}]
+
+        \node[box, fill=green!15] (user) {Mensaje del usuario};
+        \node[box, below of=user] (session) {Cargar sesion Redis};
+        \node[box, below of=session] (build) {Construir mensajes + contexto};
+        \node[box, below of=build, fill=purple!15] (llm1) {LLM: complete\_with\_tools};
+        \node[decision, below of=llm1, yshift=-0.2cm] (hatools) {tool\_calls?};
+        \node[box, right of=hatools, xshift=2.0cm, fill=yellow!20] (exec) {Ejecutar tool\\(Pandas)};
+        \node[box, below of=hatools, yshift=-0.4cm] (scope) {OUT\_OF\_SCOPE?};
+        \node[box, below of=scope] (final) {Respuesta final};
+        \node[box, below of=final, fill=green!15] (save) {Guardar sesion Redis};
+
+        \draw[arr] (user) -- (session);
+        \draw[arr] (session) -- (build);
+        \draw[arr] (build) -- (llm1);
+        \draw[arr] (llm1) -- (hatools);
+        \draw[arr] (hatools) -- node[above, font=\tiny]{si} (exec);
+        \draw[arr] (exec) |- (build);
+        \draw[arr] (hatools) -- node[right, font=\tiny]{no} (scope);
+        \draw[arr] (scope) -- (final);
+        \draw[arr] (final) -- (save);
+      \end{tikzpicture}
+    \end{column}
+    \begin{column}{0.46\textwidth}
+      \textbf{Caracteristicas del ciclo:}
+      \begin{itemize}\small
+        \item \textbf{MAX\_TOOL\_ROUNDS = 3}: evita loops infinitos.
+              Despues de 3 rondas de tool-calling, el LLM sintetiza
+              con lo que tiene.
+        \item \textbf{Multiple tools en un turno}: el LLM puede
+              llamar varias herramientas simultaneamente si necesita
+              datos de distintas dimensiones.
+        \item \textbf{Tool result como mensaje}: los resultados de cada
+              herramienta se añaden al historial con rol \texttt{tool}
+              y el \texttt{tool\_call\_id} correspondiente, conforme
+              al protocolo de OpenAI.
+        \item \textbf{OUT\_OF\_SCOPE}: si el LLM responde sin
+              tool\_calls y el texto comienza con el prefijo
+              \texttt{OUT\_OF\_SCOPE:}, el campo \texttt{is\_out\_of\_scope}
+              se retorna como \texttt{True} al frontend.
+      \end{itemize}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}[fragile]{ConversationalQueryUseCase: Nucleo del Agente}
+  \begin{lstlisting}[style=pytiny]
+MAX_TOOL_ROUNDS = 3
+
+async def execute(self, session_id: str | None, user_message: str) -> AnalysisResponse:
+    if not self._query_engine.is_loaded():
+        raise DatasetToolError("Dataset not loaded. Run standardization before using the chat.")
+
+    session   = await self._session_manager.get_or_create(session_id)
+    session.add_message(ConversationMessage(role=MessageRole.USER, content=user_message))
+
+    messages          = self._build_messages(session.get_recent_messages(max_turns=10))
+    queries_executed: list[QueryResult] = []
+    tool_round = 0
+
+    while tool_round < MAX_TOOL_ROUNDS:
+        llm_response = await self._llm.complete_with_tools(messages, DATASET_TOOLS)
+        tool_round  += 1
+
+        if not llm_response.has_tool_calls:
+            final_answer = llm_response.content or ""
+            if final_answer.strip().startswith("OUT_OF_SCOPE:"):
+                session.add_message(ConversationMessage(role=MessageRole.ASSISTANT,
+                                                        content=final_answer))
+                await self._session_manager.save(session)
+                return AnalysisResponse(session_id=session.session_id,
+                                        answer=final_answer[len("OUT_OF_SCOPE:"):].strip(),
+                                        queries_executed=[], is_out_of_scope=True)
+            break   # respuesta final sin tools
+
+        for tool_call in llm_response.tool_calls:
+            tool_result = await self._execute_tool_safe(tool_call.tool_name, tool_call.arguments)
+            if isinstance(tool_result, QueryResult):
+                queries_executed.append(tool_result)
+            messages.append({"role": "tool", "tool_call_id": tool_call.tool_id,
+                             "content": json.dumps({"data": tool_result.data[:50]})})
+  \end{lstlisting}
+
+  \begin{block}{Acceso defensivo a herramientas}
+    \small \texttt{\_execute\_tool\_safe} captura \texttt{DatasetColumnError},
+    \texttt{DatasetToolError} y cualquier excepcion generica, y los convierte en
+    mensajes de error que se añaden al historial como resultado de tool.
+    El LLM puede entonces redirigir la consulta o explicar el problema al usuario.
+  \end{block}
+\end{frame}
+
+%% ============================================================
+\section{Infraestructura: FastAPI}
+%% ============================================================
+
+\begin{frame}[fragile]{FastAPI: Lifespan y Dependency Injection}
+  \begin{columns}[T]
+    \begin{column}{0.52\textwidth}
+      \textbf{Lifespan (startup/shutdown):}
+      \begin{lstlisting}[style=pytiny]
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    init_dependencies(settings)
+
+    query_engine = get_query_engine()
+    if Path(settings.dataset_output_path).exists():
+        try:
+            rows = await query_engine.reload(
+                settings.dataset_output_path
+            )
+            logger.info("dataset_preloaded", rows=rows)
+        except Exception as exc:
+            logger.warning("dataset_preload_failed",
+                           error=str(exc))
+    yield              # app en funcionamiento
+    await shutdown_dependencies()
+      \end{lstlisting}
+    \end{column}
+    \begin{column}{0.45\textwidth}
+      \textbf{Dependency Injection:}
+      \begin{lstlisting}[style=pytiny]
+def get_standardize_use_case(
+    settings: Annotated[
+        Settings, Depends(get_settings)
+    ],
+    llm: Annotated[
+        OpenAILLMClient, Depends(get_llm)
+    ],
+    cache: Annotated[
+        RedisCacheStore, Depends(get_cache)
+    ],
+    repo: Annotated[
+        CSVTransactionRepository,
+        Depends(get_csv_repo)
+    ],
+) -> StandardizeBatchUseCase:
+    return StandardizeBatchUseCase(
+        llm=llm, cache=cache, repo=repo,
+        batch_size=settings.batch_size,
+        concurrency=settings.batch_concurrency,
+    )
+      \end{lstlisting}
+    \end{column}
+  \end{columns}
+  \vspace{0.3em}
+  \begin{block}{Preloading del dataset}
+    \small Si \texttt{standardized\_output.csv} ya existe al arrancar el servidor,
+    se carga en memoria automaticamente. Las peticiones de chat no tienen que esperar
+    la primera llamada para disponer del dataset.
+  \end{block}
+\end{frame}
+
+\begin{frame}[fragile]{FastAPI: Middleware y Manejo de Errores}
+  \begin{columns}[T]
+    \begin{column}{0.5\textwidth}
+      \textbf{RequestIDMiddleware:}
+      \begin{lstlisting}[style=pytiny]
+class RequestIDMiddleware(BaseHTTPMiddleware):
+  async def dispatch(self, request, call_next):
+    request_id = request.headers.get(
+        "X-Request-ID", str(uuid.uuid4())
+    )
+    start_time = time.perf_counter()
+    with structlog.contextvars.bound_contextvars(
+        request_id=request_id,
+        method=request.method,
+        path=request.url.path,
+    ):
+        response = await call_next(request)
+        duration_ms = round(
+            (time.perf_counter()-start_time)*1000, 2
+        )
+        response.headers["X-Request-ID"] = request_id
+        response.headers["X-Response-Time-Ms"] = (
+            str(duration_ms)
+        )
+        logger.info("request_complete",
+            status_code=response.status_code,
+            duration_ms=duration_ms)
+        return response
+      \end{lstlisting}
+    \end{column}
+    \begin{column}{0.47\textwidth}
+      \textbf{Exception handlers globales:}
+      \begin{lstlisting}[style=pytiny]
+@app.exception_handler(DomainError)
+async def domain_error_handler(
+    request: Request,
+    exc: DomainError,
+) -> JSONResponse:
+    logger.warning("unhandled_domain_error",
+        error=exc.message, context=exc.context)
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": exc.message,
+            "context": exc.context,
+        },
+    )
+
+@app.exception_handler(Exception)
+async def generic_error_handler(
+    request: Request,
+    exc: Exception,
+) -> JSONResponse:
+    logger.exception("unhandled_exception",
+                     error=str(exc))
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error"},
+    )
+      \end{lstlisting}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{Endpoints REST y Respuesta Estructurada para Frontend}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \begin{table}
+        \small
+        \begin{tabular}{p{0.9cm}p{3.2cm}p{2.0cm}}
+          \toprule
+          \textbf{Metodo} & \textbf{Ruta} & \textbf{Uso} \\
+          \midrule
+          GET & \texttt{/health} & Estado Redis/OpenAI \\
+          POST & \texttt{/api/v1/standardize} & Procesar CSV \\
+          POST & \texttt{/api/v1/standardize/quality} & Evaluar muestra \\
+          POST & \texttt{/api/v1/chat} & Turno de chat \\
+          DELETE & \texttt{/api/v1/chat/\{id\}} & Borrar sesion \\
+          POST & \texttt{/api/v1/chat/reload-dataset} & Recargar CSV \\
+          \bottomrule
+        \end{tabular}
+      \end{table}
+      \vspace{0.4em}
+      \textbf{Respuesta de \texttt{/health}:}
+      \begin{lstlisting}[style=pytiny]
+{
+  "status": "healthy",
+  "services": {
+    "openai": "ok",
+    "redis": "ok",
+    "dataset": "loaded"
+  }
+}
+      \end{lstlisting}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \textbf{Respuesta de \texttt{/api/v1/chat}:}
+      \begin{lstlisting}[style=pytiny]
+{
+  "session_id": "3fa85f64-...",
+  "answer": "El mayor gasto es en
+             Alimentacion: $45,230.50",
+  "is_out_of_scope": false,
+  "queries_executed": [
+    {
+      "tool_name": "aggregate_by_column",
+      "parameters": {
+        "group_column": "categoria",
+        "agg_column": "monto",
+        "agg_func": "sum"
+      },
+      "row_count": 10,
+      "columns": ["categoria", "sum_monto"],
+      "data": [
+        {"categoria": "Alimentacion",
+         "sum_monto": 45230.50},
+        ...
+      ]
+    }
+  ]
+}
+      \end{lstlisting}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+%% ============================================================
+\section{Flujos de Extremo a Extremo}
+%% ============================================================
+
+\begin{frame}{Flujo Completo de Estandarizacion}
+  \begin{center}
+  \begin{tikzpicture}[font=\tiny, node distance=0.55cm,
+    io/.style={draw, trapezium, trapezium left angle=70,
+               trapezium right angle=110, fill=green!15,
+               minimum width=2cm, align=center},
+    proc/.style={draw, rounded corners, fill=blue!10,
+                 minimum width=2.2cm, minimum height=0.5cm, align=center},
+    dec/.style={draw, diamond, fill=orange!15, aspect=2.5,
+                minimum width=1.8cm, align=center},
+    arr/.style={-{Stealth[length=3.5pt]}, thick},
+    cache/.style={draw, rounded corners, fill=purple!10,
+                  minimum width=2.2cm, minimum height=0.5cm, align=center}]
+
+    \node[io]  (csv)    {CSV Input\\310 registros};
+    \node[proc, right of=csv, xshift=1.8cm] (load)   {Leer RawTransactions\\CSVTransactionRepo};
+    \node[proc, right of=load, xshift=1.9cm] (hash)   {Calcular SHA-256\\por transaccion};
+    \node[cache, right of=hash, xshift=1.9cm] (redis)  {Redis GET\\cache\_key};
+    \node[dec, right of=redis, xshift=1.9cm] (hit)    {Hit?};
+    \node[proc, below of=hit, yshift=-0.6cm] (sem)    {asyncio.Semaphore\\acquire};
+    \node[proc, below of=sem, yshift=-0.1cm] (oai)    {OpenAI API\\complete\_json()};
+    \node[proc, below of=oai, yshift=-0.1cm] (val)    {Validate \&\\normalize};
+    \node[cache, left of=val, xshift=-1.9cm] (rset)   {Redis SET\\TTL 24h};
+    \node[proc, above of=rset, yshift=0.5cm] (merge)  {Merge resultados\\cached + api};
+    \node[io, above of=merge, yshift=0.3cm] (out)    {standardized\_output.csv};
+
+    \draw[arr] (csv) -- (load);
+    \draw[arr] (load) -- (hash);
+    \draw[arr] (hash) -- (redis);
+    \draw[arr] (redis) -- (hit);
+    \draw[arr] (hit) -- node[right]{no} (sem);
+    \draw[arr] (sem) -- (oai);
+    \draw[arr] (oai) -- (val);
+    \draw[arr] (val) -- (rset);
+    \draw[arr] (rset) -- (merge);
+    \draw[arr] (hit) -| node[above, xshift=-0.5cm]{si} (merge);
+    \draw[arr] (merge) -- (out);
+  \end{tikzpicture}
+  \end{center}
+
+  \begin{columns}[T]
+    \begin{column}{0.32\textwidth}
+      \begin{exampleblock}{Primera ejecucion}
+        \small 310 llamadas a OpenAI.
+        Con concurrencia=5 y batch=10:
+        $\approx$ 5--10 minutos para
+        gpt-4o-mini.
+      \end{exampleblock}
+    \end{column}
+    \begin{column}{0.32\textwidth}
+      \begin{exampleblock}{Segunda ejecucion}
+        \small 310 cache hits en Redis.
+        Tiempo total: $<$ 2 segundos.
+        Cero llamadas a la API de OpenAI.
+      \end{exampleblock}
+    \end{column}
+    \begin{column}{0.32\textwidth}
+      \begin{exampleblock}{Ejecucion parcial}
+        \small Si el prompt cambia, se
+        actualiza el prefijo \texttt{v1} a \texttt{v2}.
+        Toda la cache anterior queda
+        invalida automaticamente.
+      \end{exampleblock}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{Flujo Completo del Agente Conversacional}
+  \begin{center}
+  \begin{tikzpicture}[font=\tiny, node distance=0.5cm,
+    proc/.style={draw, rounded corners, fill=blue!10,
+                 minimum width=3.5cm, minimum height=0.48cm, align=center},
+    llm/.style={draw, rounded corners, fill=purple!15,
+                minimum width=3.5cm, minimum height=0.48cm, align=center},
+    pandas/.style={draw, rounded corners, fill=orange!15,
+                   minimum width=3.5cm, minimum height=0.48cm, align=center},
+    redis/.style={draw, rounded corners, fill=green!12,
+                  minimum width=3.5cm, minimum height=0.48cm, align=center},
+    dec/.style={draw, diamond, fill=yellow!20, aspect=2.8,
+                minimum width=2.5cm, align=center},
+    arr/.style={-{Stealth[length=3.5pt]}, thick}]
+
+    \node[proc]   (user)    {POST /api/v1/chat \{message, session\_id\}};
+    \node[redis, below of=user]  (sess)    {Redis GET session (historial)};
+    \node[proc, below of=sess]   (build)   {Construir messages[] con ultimos 10 turnos};
+    \node[llm, below of=build]   (llm1)    {OpenAI complete\_with\_tools(messages, DATASET\_TOOLS)};
+    \node[dec, below of=llm1, yshift=-0.25cm]   (tc)      {tool\_calls?};
+    \node[pandas, right of=tc, xshift=3.2cm]    (exec)    {PandasQueryEngine\\execute\_tool()};
+    \node[proc, right of=exec, xshift=3.0cm]    (append)  {Append tool result\\a messages[]};
+    \node[dec, below of=tc, yshift=-0.5cm]      (scope)   {OUT\_OF\_SCOPE?};
+    \node[llm, below of=scope, yshift=-0.3cm]   (final)   {Respuesta final al usuario};
+    \node[redis, below of=final]                (save)    {Redis SET session actualizada};
+    \node[proc, below of=save]                  (resp)    {Return AnalysisResponse \{answer, queries\_executed\}};
+
+    \draw[arr] (user) -- (sess);
+    \draw[arr] (sess) -- (build);
+    \draw[arr] (build) -- (llm1);
+    \draw[arr] (llm1) -- (tc);
+    \draw[arr] (tc) -- node[above, font=\tiny]{si (max 3x)} (exec);
+    \draw[arr] (exec) -- (append);
+    \draw[arr] (append) |- (build);
+    \draw[arr] (tc) -- node[right]{no} (scope);
+    \draw[arr] (scope) -- node[right]{no} (final);
+    \draw[arr] (scope) -| node[above, xshift=1cm, font=\tiny]{si $\to$ is\_out\_of\_scope=true} (resp);
+    \draw[arr] (final) -- (save);
+    \draw[arr] (save) -- (resp);
+  \end{tikzpicture}
+  \end{center}
+\end{frame}
+
+\begin{frame}{Observabilidad: Logging Estructurado JSON}
+  \begin{columns}[T]
+    \begin{column}{0.5\textwidth}
+      \textbf{structlog} \cite{structlog2024} emite logs en JSON por linea.
+      Cada log incluye automaticamente el \texttt{request\_id} del middleware
+      via \texttt{contextvars}, permitiendo trazar una peticion completa.
+
+      \vspace{0.4em}
+      \textbf{Ejemplo de log de estandarizacion:}
+      \begin{block}{}
+        \tiny\ttfamily
+        \{"event": "standardize\_batch\_start",\\
+        \phantom{x}"total": 310, "input\_path": "Dataset.csv",\\
+        \phantom{x}"request\_id": "3fa85f...", "level": "info"\}\\[0.2em]
+        \{"event": "cache\_check\_complete",\\
+        \phantom{x}"cached": 285, "uncached": 25,\\
+        \phantom{x}"request\_id": "3fa85f...", "level": "info"\}\\[0.2em]
+        \{"event": "standardize\_batch\_complete",\\
+        \phantom{x}"total": 310, "processed": 310,\\
+        \phantom{x}"cached": 285, "failed": 0,\\
+        \phantom{x}"request\_id": "3fa85f...", "level": "info"\}
+      \end{block}
+    \end{column}
+    \begin{column}{0.46\textwidth}
+      \textbf{Eventos clave registrados:}
+      \begin{table}
+        \tiny
+        \begin{tabular}{ll}
+          \toprule
+          \textbf{Evento} & \textbf{Nivel} \\
+          \midrule
+          cache\_unavailable\_fallback & WARNING \\
+          openai\_rate\_limit & WARNING \\
+          invalid\_category\_fallback & WARNING \\
+          transaction\_failed & ERROR \\
+          tool\_executed & INFO \\
+          dataset\_loaded & INFO \\
+          session\_deleted & INFO \\
+          request\_complete & INFO \\
+          unhandled\_exception & ERROR \\
+          redis\_health\_check\_failed & ERROR \\
+          \bottomrule
+        \end{tabular}
+      \end{table}
+      \vspace{0.3em}
+      \begin{exampleblock}{X-Response-Time-Ms}
+        \scriptsize Cada respuesta incluye el header
+        \texttt{X-Response-Time-Ms} con la latencia exacta
+        en milisegundos, facilitando la deteccion de
+        regresiones de rendimiento.
+      \end{exampleblock}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+%% ============================================================
+\section{Consideraciones de Produccion}
+%% ============================================================
+
+\begin{frame}{Rendimiento: Decisiones de Diseno}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \textbf{Concurrencia asincrona end-to-end:}
+      \begin{itemize}\small
+        \item \texttt{AsyncOpenAI}: peticiones HTTP sin bloquear
+        \item \texttt{redis.asyncio}: operaciones Redis sin bloquear
+        \item \texttt{asyncio.to\_thread}: Pandas y CSV fuera del event loop
+        \item \texttt{asyncio.Semaphore}: tasa de llamadas a OpenAI controlada
+        \item \texttt{asyncio.gather + return\_exceptions}: procesamiento de lotes sin serial bloqueante
+      \end{itemize}
+      \vspace{0.4em}
+      \textbf{Pandas vs DuckDB:}
+      \begin{itemize}\small
+        \item 310 registros $\to$ Pandas es suficiente
+        \item Latencia de setup: Pandas $<$ 1ms, DuckDB $\approx$ 50ms
+        \item El puerto \texttt{DatasetQueryPort} abstrae el motor:
+              migrar a DuckDB para 1M+ registros no requiere
+              cambiar Application ni Domain
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \textbf{Escenario de rendimiento tipico:}
+      \begin{table}
+        \small
+        \begin{tabular}{lll}
+          \toprule
+          \textbf{Operacion} & \textbf{1a vez} & \textbf{2a vez} \\
+          \midrule
+          Estandarizacion 310 & 5--10 min & $<$ 2 s \\
+          Chat (1 tool) & 1--3 s & 1--3 s \\
+          Chat (sin tool) & 0.5--1 s & 0.5--1 s \\
+          Quality (30 muestras) & 20--40 s & 20--40 s \\
+          Health check & $<$ 200 ms & $<$ 200 ms \\
+          \bottomrule
+        \end{tabular}
+      \end{table}
+      \vspace{0.4em}
+      \begin{alertblock}{Cuello de botella real}
+        \small La latencia del agente conversacional esta dominada
+        por la latencia de la API de OpenAI ($\approx$ 800ms--2s),
+        no por las operaciones Pandas o Redis.
+        Las optimizaciones de concurrencia impactan principalmente
+        la estandarizacion batch.
+      \end{alertblock}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{Limitaciones y Mejoras Propuestas}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \textbf{Limitaciones actuales:}
+      \begin{enumerate}\small
+        \item \textbf{MAX\_TOOL\_ROUNDS = 3}: preguntas muy complejas
+              que requieren mas de 3 pasos de razonamiento pueden
+              quedar con respuestas incompletas.
+        \item \textbf{Dataset en memoria}: el DataFrame se carga entero
+              en RAM. Para datasets $>$1M registros se necesita DuckDB
+              o particionamiento.
+        \item \textbf{Sesiones sin autenticacion}: cualquier cliente
+              que conozca un \texttt{session\_id} puede acceder a esa
+              sesion. En produccion se requiere JWT.
+        \item \textbf{Sin rate limiting por cliente}: un cliente puede
+              agotar la cuota de OpenAI con solicitudes masivas.
+        \item \textbf{Calidad solo por muestreo}: la evaluacion LLM
+              solo cubre hasta 10 registros por costo.
+      \end{enumerate}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \textbf{Mejoras de produccion propuestas:}
+      \begin{enumerate}\small
+        \item \textbf{OpenTelemetry}: trazas distribuidas con spans
+              para cada llamada LLM, operacion Redis y query Pandas.
+        \item \textbf{DuckDB}: reemplazar \texttt{PandasQueryEngine}
+              sin cambiar el puerto ni los casos de uso.
+        \item \textbf{Autenticacion}: middleware JWT con FastAPI
+              Security, aislando sesiones por usuario.
+        \item \textbf{Rate limiting}: slowapi con backend Redis
+              para controlar peticiones por cliente/API key.
+        \item \textbf{Streaming}: \texttt{StreamingResponse} en el
+              endpoint de chat para mostrar la respuesta del LLM
+              token a token en el frontend.
+        \item \textbf{Evaluacion automatica}: dataset de preguntas
+              con respuestas esperadas para CI/CD de calidad del agente.
+      \end{enumerate}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+%% ============================================================
+\section{Conclusion}
+%% ============================================================
+
+\begin{frame}{Resumen de Decisiones Arquitecturales Clave}
+  \begin{table}
+    \small
+    \begin{tabular}{p{3.2cm}p{4.5cm}p{4.5cm}}
+      \toprule
+      \textbf{Decision} & \textbf{Alternativa descartada} & \textbf{Justificacion} \\
+      \midrule
+      typing.Protocol & ABC + herencia & Duck typing, menor acoplamiento \\
+      OpenAI SDK nativo & LangChain & Control total, sin abstracciones opacas \\
+      Tool calling + enums & exec(codigo generado) & Determinismo, seguridad, sin alucinaciones \\
+      Pandas & DuckDB/SQLite & 310 registros, latencia de setup minima \\
+      Redis doble rol & diskcache / SQLite & Async nativo, TTL, clustering futuro \\
+      SHA-256 como cache key & ID transaccion & Idempotencia, tolerante a IDs cambiantes \\
+      asyncio.Semaphore & ThreadPool & Sin overhead de threads, control fino \\
+      tenacity & retry manual & Backoff exponencial, configurable, async-native \\
+      Fail-open en cache & Fail-fast & Disponibilidad sobre consistencia del cache \\
+      frozen dataclasses & Pydantic en domain & Sin dependencia de framework en dominio \\
+      pydantic-settings & python-dotenv manual & Validacion tipada al arranque, fail-fast \\
+      structlog JSON & logging stdlib & Logs parseables por Elasticsearch/CloudWatch \\
+      \bottomrule
+    \end{tabular}
+  \end{table}
+\end{frame}
+
+\begin{frame}{Referencias}
+  \printbibliography[heading=none]
+\end{frame}
+
+\end{document}
